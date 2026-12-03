@@ -19,7 +19,14 @@
 
 #include <switch.h>
 
-#define LOG_PATH         "sdmc:/nx2_exfat_installer.log"
+/* First hardware test must not contain the mutating installer path.
+   Enabling it is a separate future source/build review. */
+#define NX2_DIAGNOSTIC_ONLY 1
+#if NX2_DIAGNOSTIC_ONLY
+#define LOG_PATH "sdmc:/nx2_exfat_diagnostics.log"
+#else
+#define LOG_PATH "sdmc:/nx2_exfat_installer.log"
+#endif
 #define DEFAULT_DATA_DIR "sdmc:/switch/nx2-exfat-installer"
 
 /* Restrict this experimental build to the recorded 23.0.1 system update. */
@@ -33,9 +40,12 @@
 #define RECEIVE_TIMEOUT_NS (300ULL * 1000000000ULL)
 #define MIN_BATTERY_PERCENT 50U
 
+#if !NX2_DIAGNOSTIC_ONLY
 /* Once a mutating update operation is attempted, do not retry in this
    process: cancellation/failure is not proof of rollback. */
 static bool g_update_attempted = false;
+
+#endif
 
 _Static_assert(sizeof(((NsSystemDeliveryInfo *)0)->data) == 0xE0,
                "NsSystemDeliveryInfo::data must be 0xE0 bytes");
@@ -58,6 +68,7 @@ typedef struct {
     u8 bip_exfat_attr;
 } DiagState;
 
+#if !NX2_DIAGNOSTIC_ONLY
 static void FormatHostIp(u32 host_ip, char *buf, size_t sz) {
     snprintf(buf, sz, "%u.%u.%u.%u",
              (host_ip >> 24) & 0xffu,
@@ -65,6 +76,8 @@ static void FormatHostIp(u32 host_ip, char *buf, size_t sz) {
              (host_ip >> 8) & 0xffu,
              host_ip & 0xffu);
 }
+
+#endif
 
 static void ResolveDataDir(int argc, char *argv[], char *out, size_t out_sz) {
     snprintf(out, out_sz, "%s", DEFAULT_DATA_DIR);
@@ -111,6 +124,7 @@ static bool DirContainsCnmt(const char *path) {
     return has;
 }
 
+#if !NX2_DIAGNOSTIC_ONLY
 static bool AskConfirm(PadState *pad, const char *prompt) {
     LogMsg(ANSI_YELLOW "\n%s\n" ANSI_RESET "  [A] Confirm    [B] Cancel\n", prompt);
     while (appletMainLoop()) {
@@ -122,6 +136,8 @@ static bool AskConfirm(PadState *pad, const char *prompt) {
     }
     return false;
 }
+
+#endif
 
 static void RunDiagnostics(DiagState *d, const char *data_dir) {
     memset(d, 0, sizeof(*d));
@@ -187,6 +203,10 @@ static void RunDiagnostics(DiagState *d, const char *data_dir) {
                                                         NcmContentMetaType_BootImagePackage,
                                                         0, 0, UINT64_MAX, NcmContentInstallType_Full);
             LogMsg("  BootImagePackage list: rc=0x%x total=%d written=%d\n", rc_list, total, written);
+            if (R_FAILED(rc_list) || written < 0 || written > 16 || total != written) {
+                LogMsg("Boot metadata enumeration failed or was incomplete; ignoring results.\n");
+                written = 0;
+            }
             for (s32 i = 0; i < written; i++) {
                 u8 attr = 0;
                 ncmContentMetaDatabaseGetAttributes(&db, &keys[i], &attr);
@@ -210,6 +230,7 @@ static void RunDiagnostics(DiagState *d, const char *data_dir) {
     }
 }
 
+#if !NX2_DIAGNOSTIC_ONLY
 static bool ValidatePeerInfo(const DiagState *d, const NsSystemDeliveryInfo *peer) {
     LogMsg(ANSI_CYAN "DeliveryInfo:" ANSI_RESET "\n");
     LogMsg("  version=0x%08x sysup_id=0x%016llx var=%u plat=%u has_exfat=%u\n",
@@ -235,6 +256,8 @@ static bool ValidatePeerInfo(const DiagState *d, const NsSystemDeliveryInfo *pee
     }
     return true;
 }
+
+#endif
 
 /* Require adequate charge and a supported external power source at each
    mutation boundary. These are local safety policy, not Nintendo limits. */
@@ -298,6 +321,7 @@ static Result RequireFat32OnlyBootMetadata(void) {
     return 0;
 }
 
+#if !NX2_DIAGNOSTIC_ONLY
 /* Revalidate console identity and delivery profile immediately before the
    first update-state change. Reject mismatched prebuilt delivery metadata. */
 static Result RequireConsolePreflight(const NsSystemDeliveryInfo *peer) {
@@ -326,6 +350,8 @@ static Result RequireConsolePreflight(const NsSystemDeliveryInfo *peer) {
     return RequireFat32OnlyBootMetadata();
 }
 
+#endif
+
 /* Conservative policy: all status queries must succeed and show no staged
    content or nonzero receive progress before any update-state mutation.
    An undocumented idle-state error is not treated as evidence of safety. */
@@ -348,6 +374,7 @@ static Result RequireCleanUpdateState(NsSystemUpdateControl *ctrl) {
     return 0;
 }
 
+#if !NX2_DIAGNOSTIC_ONLY
 static Result ExecuteReceiveAndApply(u32 server_ip_host,
                                      NsSystemDeliveryInfo *peer_info,
                                      PadState *pad,
@@ -559,6 +586,8 @@ static Result ExecuteReceiveAndApply(u32 server_ip_host,
     return result;
 }
 
+#endif
+
 static bool SelectSdFirmwareDir(const char *data_dir, PadState *pad, char *out_dir, size_t out_sz) {
     char fw_root[320];
     snprintf(fw_root, sizeof(fw_root), "%.255s/firmwares", data_dir);
@@ -676,6 +705,7 @@ static bool SelectSdFirmwareDir(const char *data_dir, PadState *pad, char *out_d
     return false;
 }
 
+#if !NX2_DIAGNOSTIC_ONLY
 static bool ReadDeliveryInfoFile(const char *path, NsSystemDeliveryInfo *out) {
     FILE *f = fopen(path, "rb");
     if (!f) return false;
@@ -946,13 +976,76 @@ static void InstallFromSd(const DiagState *d, const char *data_dir, PadState *pa
     CatalogFree(&cat);
 }
 
+#endif
+
+#if NX2_DIAGNOSTIC_ONLY
+static void RunReadOnlyPreflight(const DiagState *d, const char *data_dir, PadState *pad) {
+    LogMsg("\n=== DIAGNOSTICS ONLY: no installation or network server ===\n");
+    u32 hos = hosversionGet();
+    bool hos_ok = HOSVER_MAJOR(hos) == 23 && HOSVER_MINOR(hos) == 0 &&
+                  HOSVER_MICRO(hos) == 1;
+    NsSystemDeliveryInfo local = {0};
+    Result info_rc = d->rc_ns;
+    if (R_SUCCEEDED(info_rc)) info_rc = nsGetSystemDeliveryInfo(&local);
+    bool local_ok = R_SUCCEEDED(info_rc) &&
+                    local.data.system_update_id == TARGET_SYSUPDATE_ID &&
+                    local.data.system_update_version == TARGET_SYSUPDATE_VERSION &&
+                    local.data.system_delivery_info_platform == 1 &&
+                    local.data.has_exfat == 0;
+    LogMsg("HOS match=%d; delivery metadata rc=0x%x match=%d\n", hos_ok, info_rc, local_ok);
+    Result power_rc = RequireSafePower();
+    Result boot_rc = d->rc_ncm;
+    if (R_SUCCEEDED(boot_rc)) boot_rc = RequireFat32OnlyBootMetadata();
+    Result update_rc = d->rc_nssu;
+    if (R_SUCCEEDED(update_rc)) {
+        NsSystemUpdateControl ctrl = {0};
+        update_rc = nssuOpenSystemUpdateControl(&ctrl);
+        if (R_SUCCEEDED(update_rc)) {
+            update_rc = RequireCleanUpdateState(&ctrl);
+            nssuControlClose(&ctrl);
+        }
+    }
+    LogMsg("Console checks: power=0x%x boot=0x%x update=0x%x\n",
+           power_rc, boot_rc, update_rc);
+
+    bool package_ok = false;
+    char fw_dir[512];
+    if (SelectSdFirmwareDir(data_dir, pad, fw_dir, sizeof(fw_dir))) {
+        u64 tid = 0;
+        u32 ver = 0;
+        bool has_exfat = false;
+        if (CatalogPeekSysUpdate(fw_dir, &tid, &ver, &has_exfat) &&
+            tid == TARGET_SYSUPDATE_ID && ver == TARGET_SYSUPDATE_VERSION && has_exfat) {
+            FirmwareCatalog cat;
+            CatalogInit(&cat);
+            package_ok = CatalogLoad(&cat, fw_dir, true) &&
+                         cat.has_sysupdate && cat.sysupdate_id == TARGET_SYSUPDATE_ID &&
+                         cat.sysupdate_version == TARGET_SYSUPDATE_VERSION && cat.has_exfat;
+            CatalogFree(&cat);
+        } else {
+            LogMsg("Package does not match required 23.0.1 exFAT metadata.\n");
+        }
+    }
+    LogMsg("Diagnostic summary: HOS=%d local=%d power=%d boot=%d update=%d package=%d\n",
+           hos_ok, local_ok, R_SUCCEEDED(power_rc), R_SUCCEEDED(boot_rc),
+           R_SUCCEEDED(update_rc), package_ok);
+    LogMsg("No installation attempted. Delivery authentication and hardware safety are not established by these checks.\n");
+}
+#endif
+
 static void PrintMenu(const DiagState *d) {
     LogMsg("\nAvailable actions:\n");
+#if NX2_DIAGNOSTIC_ONLY
+    (void)d;
+    LogMsg("  DIAGNOSTICS ONLY - installation code excluded\n");
+    LogMsg("  [A]  Check console and validate SD package\n");
+#else
     if (R_SUCCEEDED(d->rc_nssu)) {
         LogMsg("  [A]  Install exFAT from SD (23.0.1 only; experimental)\n");
     } else {
         LogMsg("  [A] (Unavailable: ns:su rc=0x%x)\n", d->rc_nssu);
     }
+#endif
     LogMsg("  [+]  Exit\n");
 }
 
@@ -980,7 +1073,11 @@ int main(int argc, char *argv[]) {
         }
 
         if (kDown & HidNpadButton_A) {
+#if NX2_DIAGNOSTIC_ONLY
+            RunReadOnlyPreflight(&diag, data_dir, &pad);
+#else
             InstallFromSd(&diag, data_dir, &pad);
+#endif
             PrintMenu(&diag);
         }
 
