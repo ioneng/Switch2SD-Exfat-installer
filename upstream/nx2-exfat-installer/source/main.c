@@ -30,6 +30,11 @@
 #define BIP_EXFAT_ID     0x040000000000081bULL
 
 #define SYSUPDATE_PORT   55556
+#define RECEIVE_TIMEOUT_NS (300ULL * 1000000000ULL)
+
+/* Once a mutating update operation is attempted, do not retry in this
+   process: cancellation/failure is not proof of rollback. */
+static bool g_update_attempted = false;
 
 _Static_assert(sizeof(((NsSystemDeliveryInfo *)0)->data) == 0xE0,
                "NsSystemDeliveryInfo::data must be 0xE0 bytes");
@@ -110,8 +115,8 @@ static bool AskConfirm(PadState *pad, const char *prompt) {
     while (appletMainLoop()) {
         padUpdate(pad);
         u64 kDown = padGetButtonsDown(pad);
-        if (kDown & HidNpadButton_A) return true;
         if (kDown & (HidNpadButton_B | HidNpadButton_Plus)) return false;
+        if (kDown & HidNpadButton_A) return true;
         consoleUpdate(NULL);
     }
     return false;
@@ -273,6 +278,7 @@ static Result ExecuteReceiveAndApply(u32 server_ip_host,
         return rc;
     }
 
+    g_update_attempted = true;
     rc = nssuNotifyExFatDriverDownloadedForDebug();
     LogMsg("nssuNotifyExFatDriverDownloadedForDebug(): rc=0x%x\n", rc);
     if (R_FAILED(rc)) {
@@ -303,14 +309,19 @@ static Result ExecuteReceiveAndApply(u32 server_ip_host,
     u32 last_metas = 0, last_contents = 0;
     u64 last_nim_bytes = 0;
     u64 tick = 0;
-    bool cancelled = false;
+    bool receive_completed = false;
+    Result result = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    const u64 start_tick = armGetSystemTick();
 
     while (appletMainLoop()) {
         padUpdate(pad);
-        if (padGetButtonsDown(pad) & HidNpadButton_B) {
-            LogMsg(ANSI_YELLOW "\nCancelling receive...\n" ANSI_RESET);
-            asyncResultCancel(&async);
-            cancelled = true;
+        if (padGetButtonsDown(pad) & (HidNpadButton_B | HidNpadButton_Plus)) {
+            LogMsg(ANSI_YELLOW "\nReceive cancelled; apply prohibited.\n" ANSI_RESET);
+            break;
+        }
+        if (armGetSystemTick() - start_tick >= armNsToTicks(RECEIVE_TIMEOUT_NS)) {
+            LogMsg(ANSI_RED "Receive deadline exceeded; apply prohibited.\n" ANSI_RESET);
+            result = KERNELRESULT(TimedOut);
             break;
         }
 
@@ -343,13 +354,31 @@ static Result ExecuteReceiveAndApply(u32 server_ip_host,
             }
         }
 
-        if (R_SUCCEEDED(asyncResultWait(&async, 100000000ULL))) {
+        Result wait_rc = asyncResultWait(&async, 100000000ULL);
+        if (R_SUCCEEDED(wait_rc)) {
+            receive_completed = true;
+            break;
+        }
+        if (wait_rc != KERNELRESULT(TimedOut)) {
+            result = wait_rc;
+            LogMsg(ANSI_RED "Receive wait failed: 0x%x\n" ANSI_RESET, wait_rc);
             break;
         }
         tick++;
     }
 
+    if (!receive_completed || !appletMainLoop()) {
+        Result cancel_rc = asyncResultCancel(&async);
+        LogMsg(ANSI_YELLOW "Receive aborted; cancel rc=0x%x. No apply attempted. Cleanup may wait for the system service.\n" ANSI_RESET, cancel_rc);
+        /* Preserve SDK cancellation/cleanup semantics. It may wait indefinitely
+           for the service, so this is not a hard deadline on cleanup. */
+        asyncResultClose(&async);
+        nssuControlClose(&ctrl);
+        return result;
+    }
+
     Result get_rc = asyncResultGet(&async);
+    result = get_rc;
 
     /* IMPORTANT: keep `async` open until AFTER ApplyReceivedUpdate!
        Closing async.s triggers ~AsyncReceiveSystemUpdateTask (0x14005c in ns),
@@ -363,7 +392,10 @@ static Result ExecuteReceiveAndApply(u32 server_ip_host,
         has_rc = nssuControlHasReceived(&ctrl, &has_recv);
         dl_rc = nssuControlHasDownloaded(&ctrl, &has_dl);
         prog_rc = nssuControlGetReceiveProgress(&ctrl, &final_prog);
-        if (R_SUCCEEDED(has_rc) && has_recv) break;
+        if (R_SUCCEEDED(has_rc) && has_recv &&
+            R_SUCCEEDED(dl_rc) && R_SUCCEEDED(prog_rc) &&
+            final_prog.total_size > 0 &&
+            final_prog.current_size == final_prog.total_size) break;
         if (t + 1 < tries) svcSleepThread(200000000ULL);
     }
 
@@ -372,18 +404,31 @@ static Result ExecuteReceiveAndApply(u32 server_ip_host,
            (long long)final_prog.current_size, (long long)final_prog.total_size);
 
     if (R_SUCCEEDED(get_rc)) {
-        if (!has_recv) {
-            LogMsg(ANSI_YELLOW "Note: HasReceived=0 despite get_rc=0x0 (has_dl=%d). ApplyReceivedUpdate checks state==3 directly.\n" ANSI_RESET,
-                   has_dl ? 1 : 0);
-        }
-        if (AskConfirm(pad, "Transfer OK! Apply now via the official updater?")) {
-            Result apply_rc = nssuControlApplyReceivedUpdate(&ctrl);
-            if (R_SUCCEEDED(apply_rc)) {
-                LogMsg(ANSI_GREEN "SUCCESS! nssuControlApplyReceivedUpdate: rc=0x0!\n" ANSI_RESET);
-                LogMsg(ANSI_GREEN "BootImagePackageExFat flashed by the official updater. Reboot Switch 2 to enable exFAT!\n" ANSI_RESET);
+        result = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        if (R_FAILED(has_rc) || R_FAILED(dl_rc) || R_FAILED(prog_rc) ||
+            !has_recv || final_prog.total_size <= 0 ||
+            final_prog.current_size != final_prog.total_size) {
+            LogMsg(ANSI_RED "Receive state not proven complete; apply prohibited.\n" ANSI_RESET);
+        } else if (AskConfirm(pad, "Receive verified. Apply now via the system updater?") &&
+                   appletMainLoop()) {
+            /* Recheck after confirmation rather than trusting an old snapshot. */
+            has_recv = false;
+            final_prog = (NsSystemUpdateProgress){0};
+            has_rc = nssuControlHasReceived(&ctrl, &has_recv);
+            dl_rc = nssuControlHasDownloaded(&ctrl, &has_dl);
+            prog_rc = nssuControlGetReceiveProgress(&ctrl, &final_prog);
+            if (R_FAILED(has_rc) || R_FAILED(dl_rc) || R_FAILED(prog_rc) ||
+                !has_recv || final_prog.total_size <= 0 ||
+                final_prog.current_size != final_prog.total_size) {
+                LogMsg(ANSI_RED "Receive state changed or is unknown; apply prohibited.\n" ANSI_RESET);
             } else {
-                LogMsg(ANSI_RED "nssuControlApplyReceivedUpdate: rc=0x%x\n" ANSI_RESET, apply_rc);
-                LogMsg(ANSI_RED "No downloaded-update fallback is permitted.\n" ANSI_RESET);
+                result = nssuControlApplyReceivedUpdate(&ctrl);
+                LogMsg("nssuControlApplyReceivedUpdate: rc=0x%x\n", result);
+                if (R_SUCCEEDED(result)) {
+                    LogMsg(ANSI_GREEN "Apply returned success. exFAT activation is not verified until after reboot.\n" ANSI_RESET);
+                } else {
+                    LogMsg(ANSI_RED "Apply failed; no downloaded-update fallback is permitted.\n" ANSI_RESET);
+                }
             }
         } else {
             LogMsg(ANSI_YELLOW "Apply cancelled by user.\n" ANSI_RESET);
@@ -399,7 +444,7 @@ static Result ExecuteReceiveAndApply(u32 server_ip_host,
         }
     }
 
-    if (cancelled || R_FAILED(get_rc)) {
+    if (R_FAILED(get_rc)) {
         asyncResultClose(&async);
     } else {
         serviceClose(&async.s);
@@ -407,7 +452,7 @@ static Result ExecuteReceiveAndApply(u32 server_ip_host,
     }
 
     nssuControlClose(&ctrl);
-    return get_rc;
+    return result;
 }
 
 static bool SelectSdFirmwareDir(const char *data_dir, PadState *pad, char *out_dir, size_t out_sz) {
@@ -685,6 +730,10 @@ static bool LoadOrBuildSdDeliveryInfo(const DiagState *d,
 
 static void InstallFromSd(const DiagState *d, const char *data_dir, PadState *pad) {
     LogMsg("\n" ANSI_CYAN "--- Standalone SD Installation (Self-Loopback nim) ---" ANSI_RESET "\n");
+    if (g_update_attempted) {
+        LogMsg(ANSI_RED "Update already attempted in this session. Do not retry; inspect system state first.\n" ANSI_RESET);
+        return;
+    }
     if (R_FAILED(d->rc_nssu)) {
         LogMsg(ANSI_RED "ns:su unavailable (rc=0x%x).\n" ANSI_RESET, d->rc_nssu);
         return;
