@@ -154,6 +154,13 @@ static bool AddMeta(FirmwareCatalog *cat, u64 tid, u32 ver, u8 mtype, u8 attr,
         cat->metas = nm;
         cat->meta_cap = ncap;
     }
+    for (size_t i = 0; i < cat->meta_count; i++) {
+        if (cat->metas[i].title_id == tid && cat->metas[i].version == ver &&
+            cat->metas[i].meta_type == mtype) {
+            LogMsg(ANSI_RED "Duplicate selected metadata key; refusing ambiguous catalog.\n" ANSI_RESET);
+            return false;
+        }
+    }
     CatalogMeta *m = &cat->metas[cat->meta_count++];
     m->title_id = tid;
     m->version = ver;
@@ -192,7 +199,10 @@ static bool AddCheck(ContentCheck **checks, size_t *count, size_t *cap,
 }
 
 static bool IsExfatBootImageMeta(u64 tid, u8 mtype, u8 attr) {
-    return (tid == BIP_EXFAT_TITLE_ID) || (mtype == META_TYPE_BOOT_IMAGE_PKG && (attr & 1));
+    /* The restricted installer must not select other boot packages merely
+       because their metadata advertises the exFAT attribute. */
+    (void)attr;
+    return tid == BIP_EXFAT_TITLE_ID && mtype == META_TYPE_BOOT_IMAGE_PKG;
 }
 
 static bool VerifyAndAddMeta(FirmwareCatalog *cat, const ParsedCnmt *pm, u8 *io_buf) {
@@ -535,6 +545,12 @@ bool CatalogLoad(FirmwareCatalog *cat, const char *fw_dir, bool exfat_only) {
                 bool seen = false;
                 for (size_t r = 0; r < req_count; r++) {
                     if (memcmp(checks[req_indices[r]].content_id, checks[c].content_id, 16) == 0) {
+                        const ContentCheck *prior = &checks[req_indices[r]];
+                        if (prior->expected_size != checks[c].expected_size ||
+                            memcmp(prior->expected_sha256, checks[c].expected_sha256, 32) != 0) {
+                            LogMsg(ANSI_RED "Conflicting size/hash for selected content ID.\n" ANSI_RESET);
+                            goto fail;
+                        }
                         seen = true;
                         break;
                     }
@@ -604,6 +620,35 @@ bool CatalogLoad(FirmwareCatalog *cat, const char *fw_dir, bool exfat_only) {
     }
     printf("\n");
 
+    /* The discovery index initially includes every NCA in the directory.
+       Retain only metadata NCAs that passed VerifyAndAddMeta and content
+       NCAs that passed the required-content SHA-256 checks above. The
+       server can no longer look up unrelated, unvalidated files. */
+    size_t retained = 0;
+    const size_t discovered = cat->file_count;
+    for (size_t i = 0; i < discovered; i++) {
+        bool allowed = false;
+        for (size_t m = 0; m < cat->meta_count && !allowed; m++) {
+            allowed = memcmp(cat->files[i].content_id,
+                             cat->metas[m].packaged_info + 32, 16) == 0;
+        }
+        for (size_t k = 0; k < req_count && !allowed; k++) {
+            allowed = memcmp(cat->files[i].content_id,
+                             checks[req_indices[k]].content_id, 16) == 0;
+        }
+        if (allowed) {
+            if (retained != i) cat->files[retained] = cat->files[i];
+            retained++;
+        }
+    }
+    if (retained == 0) {
+        LogMsg(ANSI_RED "No validated files remain in delivery allowlist.\n" ANSI_RESET);
+        goto fail;
+    }
+    cat->file_count = retained;
+    LogMsg("Delivery allowlist: %zu validated NCAs; %zu other NCAs excluded.\n",
+           retained, discovered - retained);
+
     free(sys_cnmt_buf);
     free(req_indices);
     free(checks);
@@ -645,14 +690,6 @@ const CatalogMeta *CatalogFindMeta(const FirmwareCatalog *cat, u64 title_id, u32
             return m;
         }
     }
-    const CatalogMeta *unique = NULL;
-    int matches = 0;
-    for (size_t i = 0; i < cat->meta_count; i++) {
-        const CatalogMeta *m = &cat->metas[i];
-        if (m->title_id == title_id && m->meta_type == meta_type) {
-            unique = m;
-            matches++;
-        }
-    }
-    return (matches == 1) ? unique : NULL;
+    /* No fallback to a different metadata version. */
+    return NULL;
 }
