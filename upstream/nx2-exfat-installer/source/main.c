@@ -29,26 +29,12 @@
 #define BIP_FAT32_ID     0x0400000000000819ULL
 #define BIP_EXFAT_ID     0x040000000000081bULL
 
-#define LAN_CTRL_PORT    55555
 #define SYSUPDATE_PORT   55556
-#define LAN_DISC_REQ     "NX2EXFAT_DISC"
 
 _Static_assert(sizeof(((NsSystemDeliveryInfo *)0)->data) == 0xE0,
                "NsSystemDeliveryInfo::data must be 0xE0 bytes");
 _Static_assert(sizeof(NsSystemDeliveryInfo) == 0x100,
                "NsSystemDeliveryInfo must be 0x100 bytes");
-
-typedef struct __attribute__((packed)) {
-    char magic[4]; /* "NX2E" */
-    u32 version;   /* 1 */
-    u32 server_ip_be;
-    NsSystemDeliveryInfo info;
-} LanDiscReply;
-
-typedef struct __attribute__((packed)) {
-    char magic[4]; /* "RDY0" */
-    NsSystemDeliveryInfo info;
-} LanReadyPacket;
 
 typedef struct {
     bool hos_ok;
@@ -772,171 +758,16 @@ static void InstallFromSd(const DiagState *d, const char *data_dir, PadState *pa
         CatalogFree(&cat);
         return;
     }
-    LogMsg(ANSI_GREEN "Loopback nim server listening on 0.0.0.0:%u\n" ANSI_RESET, NIM_DELIVERY_PORT);
-
-    u32 wifi_ip_host = 0;
-    if (R_SUCCEEDED(nifmInitialize(NifmServiceType_User))) {
-        u32 wifi_ip_be = 0;
-        if (R_SUCCEEDED(nifmGetCurrentIpAddress(&wifi_ip_be)) && wifi_ip_be != 0) {
-            wifi_ip_host = ntohl(wifi_ip_be);
-        }
-        nifmExit();
-    }
+    LogMsg(ANSI_GREEN "Loopback nim server listening on 127.0.0.1:%u\n" ANSI_RESET, NIM_DELIVERY_PORT);
 
     Result rrc = ExecuteReceiveAndApply(0x7F000001u /* 127.0.0.1 */, &delivery_info, pad, &nim_st);
-    if (R_FAILED(rrc) && !atomic_load(&nim_st.client_ever_connected)) {
-        LogMsg(ANSI_YELLOW "\nNote: nim never connected to 127.0.0.1:%u (rc=0x%x).\n" ANSI_RESET,
-               NIM_DELIVERY_PORT, rrc);
-        if (wifi_ip_host != 0 && wifi_ip_host != 0x7F000001u) {
-            char wip[32], prompt[160];
-            FormatHostIp(wifi_ip_host, wip, sizeof(wip));
-            snprintf(prompt, sizeof(prompt),
-                     "127.0.0.1 was not reached by nim. Retry via Switch 2's own Wi-Fi IP (%s)?", wip);
-            if (AskConfirm(pad, prompt)) {
-                ExecuteReceiveAndApply(wifi_ip_host, &delivery_info, pad, &nim_st);
-            }
-        } else {
-            LogMsg(ANSI_YELLOW "Hint: HOS may reject 127.0.0.1 or require an active Wi-Fi interface.\n" ANSI_RESET);
-            LogMsg(ANSI_YELLOW "Connect to an isolated Wi-Fi/hotspot (no Internet needed) and retry [A] for self-IP fallback.\n" ANSI_RESET);
-        }
+    if (R_FAILED(rrc)) {
+        LogMsg(ANSI_RED "Loopback update failed (rc=0x%x); no network fallback.\n" ANSI_RESET, rrc);
     }
 
     NimServerStop(&nim_st);
     socketExit();
     CatalogFree(&cat);
-}
-
-static void InstallViaLan(const DiagState *d, PadState *pad) {
-    LogMsg("\n" ANSI_CYAN "--- exFAT Installation via LAN ---" ANSI_RESET "\n");
-    if (R_FAILED(d->rc_nssu)) {
-        LogMsg(ANSI_RED "ns:su unavailable (rc=0x%x).\n" ANSI_RESET, d->rc_nssu);
-        return;
-    }
-    if (!PrepareExfatReceiveFlag(d, pad)) return;
-
-    Result rc_sock = socketInitializeDefault();
-    LogMsg("socketInitializeDefault: rc=0x%x\n", rc_sock);
-    if (R_FAILED(rc_sock)) return;
-
-    int udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (udp_fd < 0) {
-        LogMsg(ANSI_RED "UDP socket error: errno=%d\n" ANSI_RESET, errno);
-        socketExit();
-        return;
-    }
-
-    int bcast = 1;
-    setsockopt(udp_fd, SOL_SOCKET, SO_BROADCAST, &bcast, sizeof(bcast));
-    struct timeval tv = { .tv_sec = 0, .tv_usec = 300000 };
-    setsockopt(udp_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-    struct sockaddr_in dst = {0};
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(LAN_CTRL_PORT);
-    dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-
-    u32 subnet_bcast_be = 0;
-    if (R_SUCCEEDED(nifmInitialize(NifmServiceType_User))) {
-        u32 ip_be = 0, mask_be = 0, gw_be = 0, dns1_be = 0, dns2_be = 0;
-        if (R_SUCCEEDED(nifmGetCurrentIpConfigInfo(&ip_be, &mask_be, &gw_be, &dns1_be, &dns2_be)) &&
-            ip_be != 0 && mask_be != 0) {
-            subnet_bcast_be = (ip_be & mask_be) | ~mask_be;
-        }
-        nifmExit();
-    }
-
-    struct sockaddr_in dst_sub = {0};
-    if (subnet_bcast_be != 0) {
-        dst_sub.sin_family = AF_INET;
-        dst_sub.sin_port = htons(LAN_CTRL_PORT);
-        dst_sub.sin_addr.s_addr = subnet_bcast_be;
-        char bstr[32];
-        FormatHostIp(ntohl(subnet_bcast_be), bstr, sizeof(bstr));
-        LogMsg("Subnet broadcast: %s:%u\n", bstr, LAN_CTRL_PORT);
-    }
-
-    LanDiscReply reply = {0};
-    bool found = false;
-    LogMsg("Searching for LAN server (UDP %u)... ([B] to cancel)\n", LAN_CTRL_PORT);
-
-    while (appletMainLoop()) {
-        padUpdate(pad);
-        if (padGetButtonsDown(pad) & (HidNpadButton_B | HidNpadButton_Plus)) {
-            LogMsg(ANSI_YELLOW "LAN search cancelled.\n" ANSI_RESET);
-            break;
-        }
-
-        if (subnet_bcast_be != 0) {
-            sendto(udp_fd, LAN_DISC_REQ, strlen(LAN_DISC_REQ), 0, (struct sockaddr *)&dst_sub, sizeof(dst_sub));
-        }
-        sendto(udp_fd, LAN_DISC_REQ, strlen(LAN_DISC_REQ), 0, (struct sockaddr *)&dst, sizeof(dst));
-        struct sockaddr_in from = {0};
-        socklen_t from_len = sizeof(from);
-        ssize_t n = recvfrom(udp_fd, &reply, sizeof(reply), 0, (struct sockaddr *)&from, &from_len);
-        if (n == sizeof(reply) && memcmp(reply.magic, "NX2E", 4) == 0 && reply.version == 1) {
-            if (reply.server_ip_be == 0) reply.server_ip_be = from.sin_addr.s_addr;
-            found = true;
-            break;
-        }
-    }
-    close(udp_fd);
-
-    if (!found) {
-        socketExit();
-        return;
-    }
-
-    u32 server_ip_host = ntohl(reply.server_ip_be);
-    char ipbuf[32];
-    FormatHostIp(server_ip_host, ipbuf, sizeof(ipbuf));
-    LogMsg(ANSI_GREEN "LAN server found: %s\n" ANSI_RESET, ipbuf);
-
-    NsSystemDeliveryInfo disc_info;
-    memcpy(&disc_info, &reply.info, sizeof(disc_info));
-    if (!ValidatePeerInfo(d, &disc_info)) {
-        socketExit();
-        return;
-    }
-
-    int tcp_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (tcp_fd < 0) {
-        LogMsg(ANSI_RED "TCP socket error: errno=%d\n" ANSI_RESET, errno);
-        socketExit();
-        return;
-    }
-
-    struct sockaddr_in saddr = {0};
-    saddr.sin_family = AF_INET;
-    saddr.sin_port = htons(LAN_CTRL_PORT);
-    saddr.sin_addr.s_addr = reply.server_ip_be;
-
-    if (connect(tcp_fd, (struct sockaddr *)&saddr, sizeof(saddr)) < 0) {
-        LogMsg(ANSI_RED "TCP connection to %s:%u failed: errno=%d\n" ANSI_RESET,
-               ipbuf, LAN_CTRL_PORT, errno);
-        close(tcp_fd);
-        socketExit();
-        return;
-    }
-
-    LanReadyPacket rdy = {0};
-    ssize_t got = 0;
-    while (got < (ssize_t)sizeof(rdy)) {
-        ssize_t r = recv(tcp_fd, ((u8 *)&rdy) + got, sizeof(rdy) - (size_t)got, 0);
-        if (r <= 0) break;
-        got += r;
-    }
-    close(tcp_fd);
-
-    if (got != (ssize_t)sizeof(rdy) || memcmp(rdy.magic, "RDY0", 4) != 0) {
-        LogMsg(ANSI_RED "Incomplete TCP handshake (%zd / %zu bytes).\n" ANSI_RESET, got, sizeof(rdy));
-        socketExit();
-        return;
-    }
-
-    NsSystemDeliveryInfo ready_info;
-    memcpy(&ready_info, &rdy.info, sizeof(ready_info));
-    ExecuteReceiveAndApply(server_ip_host, &ready_info, pad, NULL);
-    socketExit();
 }
 
 static void PrintMenu(const DiagState *d) {
