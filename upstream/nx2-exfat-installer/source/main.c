@@ -22,6 +22,10 @@
 #define LOG_PATH         "sdmc:/nx2_exfat_installer.log"
 #define DEFAULT_DATA_DIR "sdmc:/switch/nx2-exfat-installer"
 
+/* Restrict this experimental build to the recorded 23.0.1 system update. */
+#define TARGET_SYSUPDATE_ID      0x0400000000000816ULL
+#define TARGET_SYSUPDATE_VERSION 0x5c01753cU
+
 #define BIP_FAT32_ID     0x0400000000000819ULL
 #define BIP_EXFAT_ID     0x040000000000081bULL
 
@@ -680,6 +684,25 @@ static void InstallFromSd(const DiagState *d, const char *data_dir, PadState *pa
         return;
     }
 
+    /* Refresh delivery metadata rather than trusting startup diagnostics. */
+    DiagState current = *d;
+    u32 hos = hosversionGet();
+    if (HOSVER_MAJOR(hos) != 23 || HOSVER_MINOR(hos) != 0 ||
+        HOSVER_MICRO(hos) != 1 || R_FAILED(current.rc_ns)) {
+        LogMsg(ANSI_RED "ERROR: requires verified HOS 23.0.1.\n" ANSI_RESET);
+        return;
+    }
+    memset(&current.local_info, 0, sizeof(current.local_info));
+    Result rc_info = nsGetSystemDeliveryInfo(&current.local_info);
+    current.has_local_info = R_SUCCEEDED(rc_info);
+    if (!current.has_local_info ||
+        current.local_info.data.system_update_id != TARGET_SYSUPDATE_ID ||
+        current.local_info.data.system_update_version != TARGET_SYSUPDATE_VERSION) {
+        LogMsg(ANSI_RED "ERROR: local system delivery metadata is unavailable or does not match 23.0.1.\n" ANSI_RESET);
+        return;
+    }
+    d = &current;
+
     char fw_dir[512];
     if (!SelectSdFirmwareDir(data_dir, pad, fw_dir, sizeof(fw_dir))) return;
 
@@ -693,25 +716,36 @@ static void InstallFromSd(const DiagState *d, const char *data_dir, PadState *pa
     LogMsg("Detected SD SysUp=0x%016llx ver=0x%08x has_exfat=%d\n",
            (unsigned long long)peek_tid, peek_ver, peek_exfat ? 1 : 0);
 
-    if (d->has_local_info && peek_ver < d->local_info.data.system_update_version) {
-        LogMsg(ANSI_RED "ERROR: SD firmware version (0x%08x) < local (0x%08x).\n" ANSI_RESET,
-               peek_ver, d->local_info.data.system_update_version);
+    if (peek_tid != TARGET_SYSUPDATE_ID ||
+        peek_ver != TARGET_SYSUPDATE_VERSION || !peek_exfat) {
+        LogMsg(ANSI_RED "ERROR: SD package must match 23.0.1 exactly and include exFAT.\n" ANSI_RESET);
         return;
     }
-
-    bool exfat_only = (d->has_local_info && peek_ver == d->local_info.data.system_update_version);
-    LogMsg("Catalog mode: %s\n",
-           exfat_only ? "exFAT-only fast sync" : "Full firmware update");
+    LogMsg("Catalog mode: exFAT-only fast sync\n");
 
     FirmwareCatalog cat;
     CatalogInit(&cat);
-    if (!CatalogLoad(&cat, fw_dir, exfat_only)) {
+    if (!CatalogLoad(&cat, fw_dir, true)) {
+        CatalogFree(&cat);
+        return;
+    }
+    if (!cat.has_sysupdate || cat.sysupdate_id != TARGET_SYSUPDATE_ID ||
+        cat.sysupdate_version != TARGET_SYSUPDATE_VERSION || !cat.has_exfat) {
+        LogMsg(ANSI_RED "ERROR: loaded catalog does not match the approved exFAT package.\n" ANSI_RESET);
         CatalogFree(&cat);
         return;
     }
 
     NsSystemDeliveryInfo delivery_info;
     if (!LoadOrBuildSdDeliveryInfo(d, data_dir, fw_dir, &cat, &delivery_info)) {
+        CatalogFree(&cat);
+        return;
+    }
+
+    if (delivery_info.data.system_update_id != TARGET_SYSUPDATE_ID ||
+        delivery_info.data.system_update_version != TARGET_SYSUPDATE_VERSION ||
+        delivery_info.data.has_exfat != 1) {
+        LogMsg(ANSI_RED "ERROR: delivery metadata does not match the approved exFAT target.\n" ANSI_RESET);
         CatalogFree(&cat);
         return;
     }
@@ -908,10 +942,9 @@ static void InstallViaLan(const DiagState *d, PadState *pad) {
 static void PrintMenu(const DiagState *d) {
     LogMsg("\nAvailable actions:\n");
     if (R_SUCCEEDED(d->rc_nssu)) {
-        LogMsg("  [A]  Install exFAT / Firmware from SD (100%% offline)\n");
-        LogMsg("  [X]  Install exFAT / Firmware via LAN (PC / Switch 1)\n");
+        LogMsg("  [A]  Install exFAT from SD (23.0.1 only; experimental)\n");
     } else {
-        LogMsg("  [A/X] (Unavailable: ns:su rc=0x%x)\n", d->rc_nssu);
+        LogMsg("  [A] (Unavailable: ns:su rc=0x%x)\n", d->rc_nssu);
     }
     LogMsg("  [+]  Exit\n");
 }
@@ -941,9 +974,6 @@ int main(int argc, char *argv[]) {
 
         if (kDown & HidNpadButton_A) {
             InstallFromSd(&diag, data_dir, &pad);
-            PrintMenu(&diag);
-        } else if (kDown & HidNpadButton_X) {
-            InstallViaLan(&diag, &pad);
             PrintMenu(&diag);
         }
 
