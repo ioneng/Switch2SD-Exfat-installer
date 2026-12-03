@@ -250,7 +250,7 @@ static void *NimServerThread(void *arg) {
 
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(NIM_DELIVERY_PORT);
 
     if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(lfd, 2) < 0) {
@@ -262,7 +262,7 @@ static void *NimServerThread(void *arg) {
         return NULL;
     }
 
-    LogFileOnly("nim: loopback TCP server listening on 0.0.0.0:%u\n", NIM_DELIVERY_PORT);
+    LogFileOnly("nim: loopback TCP server listening on 127.0.0.1:%u\n", NIM_DELIVERY_PORT);
     atomic_store(&st->listen_state, 1);
 
     bool sel_err_logged = false;
@@ -285,6 +285,10 @@ static void *NimServerThread(void *arg) {
         socklen_t plen = sizeof(peer);
         int cli = accept(lfd, (struct sockaddr *)&peer, &plen);
         if (cli >= 0) {
+            if (peer.sin_family != AF_INET || peer.sin_addr.s_addr != htonl(INADDR_LOOPBACK)) {
+                close(cli);
+                continue;
+            }
             HandleNimSession(st, cli, ntohl(peer.sin_addr.s_addr));
         } else if (errno != EINTR && errno != EWOULDBLOCK && errno != EAGAIN) {
             SetServerError(st, "accept error errno=%d", errno);
