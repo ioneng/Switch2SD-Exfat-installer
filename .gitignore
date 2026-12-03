@@ -1,0 +1,22 @@
+# Build outputs
+*.nro
+*.elf
+*.nso
+*.nsp
+*.nacp
+*.o
+*.d
+*.map
+build/
+# Firmware and secrets
+*.nca
+*.cnmt
+*.keys
+*.key
+*.bin
+*.zip
+firmwares/
+nx1_fw/
+NX1_FW/
+hmac_key.txt
+*.log
