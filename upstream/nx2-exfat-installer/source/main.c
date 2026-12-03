@@ -230,20 +230,26 @@ static bool ValidatePeerInfo(const DiagState *d, const NsSystemDeliveryInfo *pee
     return true;
 }
 
-static bool PrepareExfatReceiveFlag(const DiagState *d, PadState *pad) {
-    if (d->bip_exfat_found || (d->has_local_info && (d->local_info.data.has_exfat & 1))) {
-        if (!AskConfirm(pad, "WARNING: 0x040000000000081b (exFAT) appears to be installed already! Continue anyway?")) {
-            return false;
-        }
+/* Conservative policy: all status queries must succeed and show no staged
+   content or nonzero receive progress before any update-state mutation.
+   An undocumented idle-state error is not treated as evidence of safety. */
+static Result RequireCleanUpdateState(NsSystemUpdateControl *ctrl) {
+    bool has_recv = false, has_dl = false;
+    NsSystemUpdateProgress prog = {0};
+    Result rc_r = nssuControlHasReceived(ctrl, &has_recv);
+    Result rc_d = nssuControlHasDownloaded(ctrl, &has_dl);
+    Result rc_p = nssuControlGetReceiveProgress(ctrl, &prog);
+    LogMsg("Preflight: HasReceived(0x%x)=%d HasDownloaded(0x%x)=%d Progress(0x%x)=%lld/%lld\n",
+           rc_r, has_recv ? 1 : 0, rc_d, has_dl ? 1 : 0, rc_p,
+           (long long)prog.current_size, (long long)prog.total_size);
+    if (R_FAILED(rc_r)) return rc_r;
+    if (R_FAILED(rc_d)) return rc_d;
+    if (R_FAILED(rc_p)) return rc_p;
+    if (has_recv || has_dl || prog.current_size != 0 || prog.total_size != 0) {
+        LogMsg(ANSI_RED "ERROR: existing update content or progress; refusing to alter update state.\n" ANSI_RESET);
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     }
-
-    Result rc = nssuNotifyExFatDriverDownloadedForDebug();
-    LogMsg("nssuNotifyExFatDriverDownloadedForDebug(): rc=0x%x\n", rc);
-    if (R_FAILED(rc)) {
-        LogMsg(ANSI_RED "Failed to enable local exFAT flag (rc=0x%x).\n" ANSI_RESET, rc);
-        return false;
-    }
-    return true;
+    return 0;
 }
 
 static Result ExecuteReceiveAndApply(u32 server_ip_host,
@@ -254,6 +260,25 @@ static Result ExecuteReceiveAndApply(u32 server_ip_host,
     Result rc = nssuOpenSystemUpdateControl(&ctrl);
     LogMsg("nssuOpenSystemUpdateControl: rc=0x%x\n", rc);
     if (R_FAILED(rc)) return rc;
+
+    if (!AskConfirm(pad, "Begin exFAT receive? This changes system update state before the final apply prompt.")) {
+        nssuControlClose(&ctrl);
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+
+    rc = RequireCleanUpdateState(&ctrl);
+    if (R_FAILED(rc)) {
+        LogMsg(ANSI_RED "ERROR: update state not proven clean (rc=0x%x). No update-state mutation attempted.\n" ANSI_RESET, rc);
+        nssuControlClose(&ctrl);
+        return rc;
+    }
+
+    rc = nssuNotifyExFatDriverDownloadedForDebug();
+    LogMsg("nssuNotifyExFatDriverDownloadedForDebug(): rc=0x%x\n", rc);
+    if (R_FAILED(rc)) {
+        nssuControlClose(&ctrl);
+        return rc;
+    }
 
     rc = nssuControlSetupToReceiveSystemUpdate(&ctrl);
     LogMsg("nssuControlSetupToReceiveSystemUpdate: rc=0x%x\n", rc);
@@ -358,12 +383,7 @@ static Result ExecuteReceiveAndApply(u32 server_ip_host,
                 LogMsg(ANSI_GREEN "BootImagePackageExFat flashed by the official updater. Reboot Switch 2 to enable exFAT!\n" ANSI_RESET);
             } else {
                 LogMsg(ANSI_RED "nssuControlApplyReceivedUpdate: rc=0x%x\n" ANSI_RESET, apply_rc);
-                if (has_dl) {
-                    if (AskConfirm(pad, "ApplyReceivedUpdate failed, but HasDownloaded=1. Try ApplyDownloadedUpdate?")) {
-                        Result dl_apply_rc = nssuControlApplyDownloadedUpdate(&ctrl);
-                        LogMsg("nssuControlApplyDownloadedUpdate: rc=0x%x\n", dl_apply_rc);
-                    }
-                }
+                LogMsg(ANSI_RED "No downloaded-update fallback is permitted.\n" ANSI_RESET);
             }
         } else {
             LogMsg(ANSI_YELLOW "Apply cancelled by user.\n" ANSI_RESET);
@@ -736,7 +756,8 @@ static void InstallFromSd(const DiagState *d, const char *data_dir, PadState *pa
         return;
     }
 
-    if (!PrepareExfatReceiveFlag(d, pad)) {
+    if (d->bip_exfat_found || (d->local_info.data.has_exfat & 1)) {
+        LogMsg(ANSI_YELLOW "exFAT appears to be installed already; refusing reinstallation.\n" ANSI_RESET);
         CatalogFree(&cat);
         return;
     }
