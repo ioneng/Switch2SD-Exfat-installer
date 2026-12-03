@@ -31,6 +31,7 @@
 
 #define SYSUPDATE_PORT   55556
 #define RECEIVE_TIMEOUT_NS (300ULL * 1000000000ULL)
+#define MIN_BATTERY_PERCENT 50U
 
 /* Once a mutating update operation is attempted, do not retry in this
    process: cancellation/failure is not proof of rollback. */
@@ -235,6 +236,96 @@ static bool ValidatePeerInfo(const DiagState *d, const NsSystemDeliveryInfo *pee
     return true;
 }
 
+/* Require adequate charge and a supported external power source at each
+   mutation boundary. These are local safety policy, not Nintendo limits. */
+static Result RequireSafePower(void) {
+    Result rc = psmInitialize();
+    if (R_FAILED(rc)) {
+        LogMsg(ANSI_RED "ERROR: battery service unavailable (rc=0x%x).\n" ANSI_RESET, rc);
+        return rc;
+    }
+
+    u32 percent = 0;
+    PsmChargerType charger = PsmChargerType_Unconnected;
+    Result battery_rc = psmGetBatteryChargePercentage(&percent);
+    Result charger_rc = psmGetChargerType(&charger);
+    psmExit();
+
+    LogMsg("Power preflight: charge(0x%x)=%u%% charger(0x%x)=%u\n",
+           battery_rc, percent, charger_rc, (unsigned)charger);
+    if (R_FAILED(battery_rc)) return battery_rc;
+    if (R_FAILED(charger_rc)) return charger_rc;
+    if (percent < MIN_BATTERY_PERCENT || percent > 100U ||
+        charger != PsmChargerType_EnoughPower) {
+        LogMsg(ANSI_RED "ERROR: require at least %u%% battery and a supported full-power charger.\n" ANSI_RESET,
+               MIN_BATTERY_PERCENT);
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+    return 0;
+}
+
+/* Requery the installed boot metadata. Never infer absence of exFAT from
+   a failed or truncated enumeration. This checks metadata, not raw NAND. */
+static Result RequireFat32OnlyBootMetadata(void) {
+    NcmContentMetaDatabase db = {0};
+    Result rc = ncmOpenContentMetaDatabase(&db, NcmStorageId_BuiltInSystem);
+    if (R_FAILED(rc)) return rc;
+
+    NcmContentMetaKey keys[16] = {0};
+    s32 total = 0, written = 0;
+    rc = ncmContentMetaDatabaseList(&db, &total, &written, keys, 16,
+                                    NcmContentMetaType_BootImagePackage,
+                                    0, 0, UINT64_MAX, NcmContentInstallType_Full);
+    ncmContentMetaDatabaseClose(&db);
+
+    LogMsg("Boot preflight: list rc=0x%x total=%d written=%d\n", rc, total, written);
+    if (R_FAILED(rc)) return rc;
+    if (total != written || written <= 0 || written > 16) {
+        LogMsg(ANSI_RED "ERROR: incomplete boot metadata enumeration.\n" ANSI_RESET);
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+    unsigned fat32_count = 0, exfat_count = 0;
+    for (s32 i = 0; i < written; i++) {
+        if (keys[i].id == BIP_FAT32_ID) fat32_count++;
+        if (keys[i].id == BIP_EXFAT_ID) exfat_count++;
+    }
+    LogMsg("Boot preflight: FAT32 entries=%u exFAT entries=%u\n",
+           fat32_count, exfat_count);
+    if (fat32_count != 1 || exfat_count != 0) {
+        LogMsg(ANSI_RED "ERROR: expected exactly one FAT32 boot package and no exFAT package.\n" ANSI_RESET);
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+    return 0;
+}
+
+/* Revalidate console identity and delivery profile immediately before the
+   first update-state change. Reject mismatched prebuilt delivery metadata. */
+static Result RequireConsolePreflight(const NsSystemDeliveryInfo *peer) {
+    u32 hos = hosversionGet();
+    if (HOSVER_MAJOR(hos) != 23 || HOSVER_MINOR(hos) != 0 ||
+        HOSVER_MICRO(hos) != 1) {
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+    NsSystemDeliveryInfo local = {0};
+    Result rc = nsGetSystemDeliveryInfo(&local);
+    if (R_FAILED(rc)) return rc;
+    if (local.data.system_update_id != TARGET_SYSUPDATE_ID ||
+        local.data.system_update_version != TARGET_SYSUPDATE_VERSION ||
+        local.data.system_delivery_info_platform != 1 ||
+        local.data.has_exfat != 0 ||
+        peer->data.system_update_id != local.data.system_update_id ||
+        peer->data.system_update_version != local.data.system_update_version ||
+        peer->data.system_delivery_info_platform != local.data.system_delivery_info_platform ||
+        peer->data.firmware_variation_id != local.data.firmware_variation_id ||
+        peer->data.updatable_firmware_group_id != local.data.updatable_firmware_group_id ||
+        peer->data.platform_region != local.data.platform_region ||
+        peer->data.has_exfat != 1) {
+        LogMsg(ANSI_RED "ERROR: console and proposed delivery profiles do not match required state.\n" ANSI_RESET);
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+    return RequireFat32OnlyBootMetadata();
+}
+
 /* Conservative policy: all status queries must succeed and show no staged
    content or nonzero receive progress before any update-state mutation.
    An undocumented idle-state error is not treated as evidence of safety. */
@@ -274,6 +365,14 @@ static Result ExecuteReceiveAndApply(u32 server_ip_host,
     rc = RequireCleanUpdateState(&ctrl);
     if (R_FAILED(rc)) {
         LogMsg(ANSI_RED "ERROR: update state not proven clean (rc=0x%x). No update-state mutation attempted.\n" ANSI_RESET, rc);
+        nssuControlClose(&ctrl);
+        return rc;
+    }
+
+    rc = RequireConsolePreflight(peer_info);
+    if (R_SUCCEEDED(rc)) rc = RequireSafePower();
+    if (R_FAILED(rc)) {
+        LogMsg(ANSI_RED "ERROR: console/power preflight failed (rc=0x%x). No update-state mutation attempted.\n" ANSI_RESET, rc);
         nssuControlClose(&ctrl);
         return rc;
     }
@@ -422,12 +521,17 @@ static Result ExecuteReceiveAndApply(u32 server_ip_host,
                 final_prog.current_size != final_prog.total_size) {
                 LogMsg(ANSI_RED "Receive state changed or is unknown; apply prohibited.\n" ANSI_RESET);
             } else {
-                result = nssuControlApplyReceivedUpdate(&ctrl);
-                LogMsg("nssuControlApplyReceivedUpdate: rc=0x%x\n", result);
-                if (R_SUCCEEDED(result)) {
-                    LogMsg(ANSI_GREEN "Apply returned success. exFAT activation is not verified until after reboot.\n" ANSI_RESET);
+                result = RequireSafePower();
+                if (R_FAILED(result)) {
+                    LogMsg(ANSI_RED "Power preflight failed; apply prohibited.\n" ANSI_RESET);
                 } else {
-                    LogMsg(ANSI_RED "Apply failed; no downloaded-update fallback is permitted.\n" ANSI_RESET);
+                    result = nssuControlApplyReceivedUpdate(&ctrl);
+                    LogMsg("nssuControlApplyReceivedUpdate: rc=0x%x\n", result);
+                    if (R_SUCCEEDED(result)) {
+                        LogMsg(ANSI_GREEN "Apply returned success. exFAT activation is not verified until after reboot.\n" ANSI_RESET);
+                    } else {
+                        LogMsg(ANSI_RED "Apply failed; no downloaded-update fallback is permitted.\n" ANSI_RESET);
+                    }
                 }
             }
         } else {
@@ -734,10 +838,12 @@ static void InstallFromSd(const DiagState *d, const char *data_dir, PadState *pa
         LogMsg(ANSI_RED "Update already attempted in this session. Do not retry; inspect system state first.\n" ANSI_RESET);
         return;
     }
-    if (R_FAILED(d->rc_nssu)) {
-        LogMsg(ANSI_RED "ns:su unavailable (rc=0x%x).\n" ANSI_RESET, d->rc_nssu);
+    if (R_FAILED(d->rc_nssu) || R_FAILED(d->rc_ncm)) {
+        LogMsg(ANSI_RED "Required update or content metadata service unavailable (ns:su=0x%x ncm=0x%x).\n" ANSI_RESET,
+               d->rc_nssu, d->rc_ncm);
         return;
     }
+    if (R_FAILED(RequireSafePower()) || R_FAILED(RequireFat32OnlyBootMetadata())) return;
 
     /* Refresh delivery metadata rather than trusting startup diagnostics. */
     DiagState current = *d;
