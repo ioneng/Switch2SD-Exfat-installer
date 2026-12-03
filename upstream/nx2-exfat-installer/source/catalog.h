@@ -46,8 +46,8 @@ bool CatalogPeekSysUpdate(const char *fw_dir, u64 *out_tid, u32 *out_ver, bool *
 /** Scan fw_dir for .nca/.cnmt.nca + .cnmt, verifying SHA-256 hashes (fast exfat_only mode or full firmware). */
 bool CatalogLoad(FirmwareCatalog *cat, const char *fw_dir, bool exfat_only);
 
-/** Find a file entry by 16-byte ContentId. */
+/** Find a file entry by 16-byte ContentId. After successful CatalogLoad, only validated entries remain. */
 const CatalogFile *CatalogFindFile(const FirmwareCatalog *cat, const u8 content_id[16]);
 
-/** Find a meta entry by (title_id, version, meta_type), falling back to unique (title_id, meta_type). */
+/** Find a meta entry by exact (title_id, version, meta_type); no version fallback. */
 const CatalogMeta *CatalogFindMeta(const FirmwareCatalog *cat, u64 title_id, u32 version, u8 meta_type);
