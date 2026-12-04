@@ -38,7 +38,7 @@
 
 #define SYSUPDATE_PORT   55556
 #define RECEIVE_TIMEOUT_NS (300ULL * 1000000000ULL)
-#define MIN_BATTERY_PERCENT 50U
+#define MIN_BATTERY_PERCENT 30U
 
 #if !NX2_DIAGNOSTIC_ONLY
 /* Once a mutating update operation is attempted, do not retry in this
