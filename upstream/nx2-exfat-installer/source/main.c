@@ -38,7 +38,7 @@
 
 #define SYSUPDATE_PORT   55556
 #define RECEIVE_TIMEOUT_NS (300ULL * 1000000000ULL)
-#define MIN_BATTERY_PERCENT 30U
+#define MIN_BATTERY_PERCENT 39U
 
 #if !NX2_DIAGNOSTIC_ONLY
 /* Once a mutating update operation is attempted, do not retry in this
@@ -139,15 +139,42 @@ static bool AskConfirm(PadState *pad, const char *prompt) {
 
 #endif
 
+/* libounce reports a fixed 20.0.0 runtime baseline on Switch 2.
+   Query set:sys directly; never override the SDK's runtime version. */
+static Result RequireTargetFirmware(void) {
+    Result rc = setsysInitialize();
+    if (R_FAILED(rc)) {
+        LogMsg("Firmware query: setsysInitialize rc=0x%x\n", rc);
+        return rc;
+    }
+    SetSysFirmwareVersion fw = {0};
+    rc = setsysGetFirmwareVersion(&fw);
+    setsysExit();
+    if (R_FAILED(rc)) {
+        LogMsg("Firmware query: setsysGetFirmwareVersion rc=0x%x\n", rc);
+        return rc;
+    }
+    LogMsg("Firmware from set:sys: %u.%u.%u display=%.*s\n",
+           (unsigned)fw.major, (unsigned)fw.minor, (unsigned)fw.micro,
+           (int)sizeof(fw.display_version), fw.display_version);
+    if (fw.major != 23 || fw.minor != 0 || fw.micro != 1) {
+        LogMsg("ERROR: set:sys firmware does not match 23.0.1.\n");
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+    return 0;
+}
+
 static void RunDiagnostics(DiagState *d, const char *data_dir) {
     memset(d, 0, sizeof(*d));
 
     u32 ver = hosversionGet();
     LogMsg(ANSI_CYAN "=== NX2 exFAT Installer (Read-Only Diagnostics) ===" ANSI_RESET "\n");
-    LogMsg("HOS: %u.%u.%u (raw=0x%x) | sizeof(NsSystemDeliveryInfo)=%zu\n",
+    LogMsg("SDK runtime baseline: %u.%u.%u (raw=0x%x) | sizeof(NsSystemDeliveryInfo)=%zu\n",
            HOSVER_MAJOR(ver), HOSVER_MINOR(ver), HOSVER_MICRO(ver),
            ver, sizeof(NsSystemDeliveryInfo));
     LogMsg("SD data dir: %s\n", data_dir);
+    Result fw_rc = RequireTargetFirmware();
+    LogMsg("Firmware target check: rc=0x%x\n", fw_rc);
 
     /* 1. Check ns:su + current ISystemUpdateControl state */
     d->rc_nssu = nssuInitialize();
@@ -325,11 +352,8 @@ static Result RequireFat32OnlyBootMetadata(void) {
 /* Revalidate console identity and delivery profile immediately before the
    first update-state change. Reject mismatched prebuilt delivery metadata. */
 static Result RequireConsolePreflight(const NsSystemDeliveryInfo *peer) {
-    u32 hos = hosversionGet();
-    if (HOSVER_MAJOR(hos) != 23 || HOSVER_MINOR(hos) != 0 ||
-        HOSVER_MICRO(hos) != 1) {
-        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
-    }
+    Result fw_rc = RequireTargetFirmware();
+    if (R_FAILED(fw_rc)) return fw_rc;
     NsSystemDeliveryInfo local = {0};
     Result rc = nsGetSystemDeliveryInfo(&local);
     if (R_FAILED(rc)) return rc;
@@ -877,9 +901,7 @@ static void InstallFromSd(const DiagState *d, const char *data_dir, PadState *pa
 
     /* Refresh delivery metadata rather than trusting startup diagnostics. */
     DiagState current = *d;
-    u32 hos = hosversionGet();
-    if (HOSVER_MAJOR(hos) != 23 || HOSVER_MINOR(hos) != 0 ||
-        HOSVER_MICRO(hos) != 1 || R_FAILED(current.rc_ns)) {
+    if (R_FAILED(RequireTargetFirmware()) || R_FAILED(current.rc_ns)) {
         LogMsg(ANSI_RED "ERROR: requires verified HOS 23.0.1.\n" ANSI_RESET);
         return;
     }
@@ -981,9 +1003,8 @@ static void InstallFromSd(const DiagState *d, const char *data_dir, PadState *pa
 #if NX2_DIAGNOSTIC_ONLY
 static void RunReadOnlyPreflight(const DiagState *d, const char *data_dir, PadState *pad) {
     LogMsg("\n=== DIAGNOSTICS ONLY: no installation or network server ===\n");
-    u32 hos = hosversionGet();
-    bool hos_ok = HOSVER_MAJOR(hos) == 23 && HOSVER_MINOR(hos) == 0 &&
-                  HOSVER_MICRO(hos) == 1;
+    Result fw_rc = RequireTargetFirmware();
+    bool hos_ok = R_SUCCEEDED(fw_rc);
     NsSystemDeliveryInfo local = {0};
     Result info_rc = d->rc_ns;
     if (R_SUCCEEDED(info_rc)) info_rc = nsGetSystemDeliveryInfo(&local);
@@ -992,7 +1013,8 @@ static void RunReadOnlyPreflight(const DiagState *d, const char *data_dir, PadSt
                     local.data.system_update_version == TARGET_SYSUPDATE_VERSION &&
                     local.data.system_delivery_info_platform == 1 &&
                     local.data.has_exfat == 0;
-    LogMsg("HOS match=%d; delivery metadata rc=0x%x match=%d\n", hos_ok, info_rc, local_ok);
+    LogMsg("Actual firmware rc=0x%x match=%d; delivery metadata rc=0x%x match=%d\n",
+           fw_rc, hos_ok, info_rc, local_ok);
     Result power_rc = RequireSafePower();
     Result boot_rc = d->rc_ncm;
     if (R_SUCCEEDED(boot_rc)) boot_rc = RequireFat32OnlyBootMetadata();
